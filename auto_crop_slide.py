@@ -47,6 +47,44 @@ from pathlib import Path
 
 SUPPORTED_ASPECTS = [16 / 9, 4 / 3]   # modern 16:9 and classic 4:3
 ASPECT_TOLERANCE  = 0.08               # ±8 % of the target ratio
+BLACK_THRESHOLD   = 20                 # pixel mean below this → "black" border row/col
+MAX_BORDER_FRAC   = 0.10               # don't strip more than 10 % from any edge
+
+
+def _strip_black_borders(gray: np.ndarray) -> tuple[int, int, int, int]:
+    """
+    Detect contiguous black rows/columns at each edge (from screen-recording
+    padding) and return how many pixels to strip: (top, bottom, left, right).
+    """
+    h, w = gray.shape
+    max_v = int(h * MAX_BORDER_FRAC)
+    max_h = int(w * MAX_BORDER_FRAC)
+
+    top = 0
+    for i in range(max_v):
+        if np.mean(gray[i, :]) > BLACK_THRESHOLD:
+            break
+        top = i + 1
+
+    bottom = 0
+    for i in range(h - 1, h - 1 - max_v, -1):
+        if np.mean(gray[i, :]) > BLACK_THRESHOLD:
+            break
+        bottom = h - i
+
+    left = 0
+    for j in range(max_h):
+        if np.mean(gray[:, j]) > BLACK_THRESHOLD:
+            break
+        left = j + 1
+
+    right = 0
+    for j in range(w - 1, w - 1 - max_h, -1):
+        if np.mean(gray[:, j]) > BLACK_THRESHOLD:
+            break
+        right = w - j
+
+    return top, bottom, left, right
 
 
 def _score_aspect(aspect: float) -> float:
@@ -71,13 +109,20 @@ def detect_slide_bbox(img: np.ndarray) -> tuple[int, int, int, int] | None:
     h, w = img.shape[:2]
     gray  = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
+    # ---- strip black recording borders ------------------------------------
+    strip_t, strip_b, strip_l, strip_r = _strip_black_borders(gray)
+    if strip_t or strip_b or strip_l or strip_r:
+        gray = gray[strip_t:h - strip_b if strip_b else h,
+                     strip_l:w - strip_r if strip_r else w]
+    ih, iw = gray.shape  # inner dimensions (after border strip)
+
     # ---- edge detection ---------------------------------------------------
     edges  = cv2.Canny(gray, 20, 60)
     kernel = np.ones((3, 3), np.uint8)
     edges  = cv2.dilate(edges, kernel, iterations=1)
 
     # ---- contour analysis -------------------------------------------------
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
 
     best_score = -1.0
     best_bbox  = None
@@ -94,9 +139,16 @@ def detect_slide_bbox(img: np.ndarray) -> tuple[int, int, int, int] | None:
         if len(approx) != 4:
             continue
 
-        # 2. Must cover a reasonable fraction of the screen
-        area_ratio = area / (w * h)
+        # 2. Must cover a reasonable fraction of the (inner) image
+        area_ratio = area / (iw * ih)
         if not (0.08 <= area_ratio <= 0.95):
+            continue
+
+        # 3. Reject window/desktop boundaries: in editing view the slide
+        #    never spans the full height (ribbon + status-bar always exist)
+        margin_t = cy / ih
+        margin_b = (ih - cy - ch) / ih
+        if margin_t < 0.02 and margin_b < 0.02:
             continue
 
         # 3. Must be a nearly solid (filled) rectangle
@@ -115,6 +167,11 @@ def detect_slide_bbox(img: np.ndarray) -> tuple[int, int, int, int] | None:
         if score > best_score:
             best_score = score
             best_bbox  = (cx, cy, cw, ch)
+
+    # ---- map coordinates back to original image ---------------------------
+    if best_bbox is not None:
+        cx, cy, cw, ch = best_bbox
+        best_bbox = (cx + strip_l, cy + strip_t, cw, ch)
 
     return best_bbox
 
