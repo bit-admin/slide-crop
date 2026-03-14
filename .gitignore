@@ -1,3 +1,7 @@
 venv/
-test/
 .DS_Store
+runs/
+__pycache__/
+*.pyc
+test/
+yolov8n.pt

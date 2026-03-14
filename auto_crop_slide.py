@@ -36,6 +36,7 @@ Requirements
 """
 
 import sys
+import random
 import cv2
 import numpy as np
 from pathlib import Path
@@ -46,7 +47,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 SUPPORTED_ASPECTS = [16 / 9, 4 / 3]   # modern 16:9 and classic 4:3
-ASPECT_TOLERANCE  = 0.08               # ±8 % of the target ratio
+ASPECT_TOLERANCE  = 0.12               # ±12 % of the target ratio
 BLACK_THRESHOLD   = 20                 # pixel mean below this → "black" border row/col
 MAX_BORDER_FRAC   = 0.10               # don't strip more than 10 % from any edge
 
@@ -218,6 +219,123 @@ def crop_slide_from_screenshot(
 
 
 # ---------------------------------------------------------------------------
+# YOLO training-data generation
+# ---------------------------------------------------------------------------
+
+def _bbox_to_yolo(x: int, y: int, w: int, h: int, img_w: int, img_h: int) -> str:
+    """Convert pixel bbox (x, y, w, h) to YOLO normalised format: '0 xc yc w h'."""
+    xc = (x + w / 2) / img_w
+    yc = (y + h / 2) / img_h
+    nw = w / img_w
+    nh = h / img_h
+    return f"0 {xc:.6f} {yc:.6f} {nw:.6f} {nh:.6f}"
+
+
+def _generate_yolo_dataset(
+    input_dir: Path,
+    dataset_dir: Path,
+    split: float = 0.9,
+    seed: int = 42,
+) -> None:
+    """Scan *input_dir* for images, run CV detection, and build a YOLO dataset."""
+    files = sorted(p for p in input_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS)
+    if not files:
+        print(f"No images found in {input_dir}")
+        sys.exit(1)
+
+    # ---- detect slides -----------------------------------------------------
+    samples: list[tuple[Path, tuple[int, int, int, int], int, int]] = []
+    fail_count = 0
+    for f in files:
+        img = cv2.imread(str(f))
+        if img is None:
+            print(f"[skip]  Cannot read: {f}")
+            fail_count += 1
+            continue
+        bbox = detect_slide_bbox(img)
+        if bbox is None:
+            print(f"[fail]  No slide detected: {f}")
+            fail_count += 1
+            continue
+        ih, iw = img.shape[:2]
+        samples.append((f, bbox, iw, ih))
+
+    print(f"\nDetected {len(samples)}/{len(files)} slides ({fail_count} failed)")
+    if not samples:
+        print("Nothing to write.")
+        sys.exit(1)
+
+    # ---- shuffle & split ---------------------------------------------------
+    rng = random.Random(seed)
+    rng.shuffle(samples)
+    split_idx = int(len(samples) * split)
+    splits = {"train": samples[:split_idx], "val": samples[split_idx:]}
+
+    # ---- create directories ------------------------------------------------
+    for part in ("train", "val"):
+        (dataset_dir / "images" / part).mkdir(parents=True, exist_ok=True)
+        (dataset_dir / "labels" / part).mkdir(parents=True, exist_ok=True)
+
+    # ---- write symlinks + labels -------------------------------------------
+    for part, part_samples in splits.items():
+        for path, bbox, iw, ih in part_samples:
+            stem = path.stem
+            ext = path.suffix
+            sym = dataset_dir / "images" / part / (stem + ext)
+            if not sym.exists():
+                sym.symlink_to(path.resolve())
+            label = dataset_dir / "labels" / part / (stem + ".txt")
+            label.write_text(_bbox_to_yolo(*bbox, iw, ih) + "\n")
+
+    # ---- write dataset.yaml ------------------------------------------------
+    yaml_path = dataset_dir / "dataset.yaml"
+    yaml_path.write_text(
+        f"path: {dataset_dir.resolve()}\n"
+        f"train: images/train\n"
+        f"val: images/val\n"
+        f"\n"
+        f"names:\n"
+        f"  0: slide\n"
+    )
+
+    print(f"Train: {len(splits['train'])}  Val: {len(splits['val'])}")
+    print(f"Dataset written to {dataset_dir.resolve()}")
+    print(f"YAML: {yaml_path.resolve()}")
+
+
+def _yolo_main(args: list[str]) -> None:
+    """Parse CLI args for the 'yolo' subcommand and generate the dataset."""
+    if not args:
+        print("Usage: python auto_crop_slide.py yolo <input_dir> [dataset_dir] [--split 0.9] [--seed 42]")
+        sys.exit(1)
+
+    input_dir = Path(args[0])
+    dataset_dir: Path | None = None
+    split = 0.9
+    seed = 42
+
+    i = 1
+    while i < len(args):
+        if args[i] == "--split":
+            split = float(args[i + 1])
+            i += 2
+        elif args[i] == "--seed":
+            seed = int(args[i + 1])
+            i += 2
+        elif dataset_dir is None:
+            dataset_dir = Path(args[i])
+            i += 1
+        else:
+            print(f"Unknown argument: {args[i]}")
+            sys.exit(1)
+
+    if dataset_dir is None:
+        dataset_dir = input_dir / "yolo_dataset"
+
+    _generate_yolo_dataset(input_dir, dataset_dir, split=split, seed=seed)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -250,7 +368,12 @@ def main(args: list[str]):
         print("Usage:")
         print("  python auto_crop_slide.py <image_file> [output_file]")
         print("  python auto_crop_slide.py <input_dir>  [output_dir]")
+        print("  python auto_crop_slide.py yolo <input_dir> [dataset_dir] [--split 0.9] [--seed 42]")
         sys.exit(1)
+
+    if args[0] == "yolo":
+        _yolo_main(args[1:])
+        return
 
     src = Path(args[0])
     dst = Path(args[1]) if len(args) > 1 else None
